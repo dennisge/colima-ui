@@ -522,79 +522,86 @@ async fn publish_changes(
     state: &Arc<RwLock<DockerState>>,
     changes: &mut ResourceChanges,
 ) {
-    if let Some(data) = update_cache(docker, state, changes).await {
-        crate::sse::emit_all("docker-state-updated", &data);
-    }
+    update_cache(docker, state, changes, |data| {
+        crate::sse::emit_all("docker-state-updated", data);
+    }).await;
+}
+
+fn snapshot(state: &DockerState, changed: &[&str]) -> serde_json::Value {
+    // Keep both snapshot fields for existing SSE clients.
+    serde_json::json!({
+        "containers": state.containers_cache,
+        "images": state.images_cache,
+        "changed": changed,
+    })
 }
 
 async fn update_cache(
     docker: &Docker,
     state: &Arc<RwLock<DockerState>>,
     changes: &mut ResourceChanges,
-) -> Option<serde_json::Value> {
+    emit: impl Fn(&serde_json::Value),
+) {
+    // Volume/network invalidations require no Docker inventory query.
+    {
+        let lock = state.read().await;
+        if lock.suppressed || lock.docker.is_none() {
+            return;
+        }
+        let mut refreshed = Vec::new();
+        if std::mem::take(&mut changes.volumes) {
+            refreshed.push("volumes");
+        }
+        if std::mem::take(&mut changes.networks) {
+            refreshed.push("networks");
+        }
+        if !refreshed.is_empty() {
+            emit(&snapshot(&lock, &refreshed));
+        }
+    }
+
     let containers = async {
         if !changes.containers {
-            return None;
+            return;
         }
         let result = tokio::time::timeout(
             Duration::from_secs(5),
             docker.list_containers(Some(ListContainersOptions { all: true, ..Default::default() })),
         ).await;
         match result {
-            Ok(Ok(items)) => Some(map_containers(&items)),
-            failure => {
-                eprintln!("[DockerWatcher] list_containers failed: {failure:?}");
-                None
+            Ok(Ok(items)) => {
+                let mut lock = state.write().await;
+                if !lock.suppressed && lock.docker.is_some() {
+                    lock.containers_cache = map_containers(&items);
+                    changes.containers = false;
+                    emit(&snapshot(&lock, &["containers"]));
+                }
             }
+            failure => eprintln!("[DockerWatcher] list_containers failed: {failure:?}"),
         }
     };
     let images = async {
         if !changes.images {
-            return None;
+            return;
         }
         let result = tokio::time::timeout(
             Duration::from_secs(5),
             docker.list_images(Some(ListImagesOptions { all: false, ..Default::default() })),
         ).await;
         match result {
-            Ok(Ok(items)) => Some(map_images(&items)),
-            failure => {
-                eprintln!("[DockerWatcher] list_images failed: {failure:?}");
-                None
+            Ok(Ok(items)) => {
+                let mut lock = state.write().await;
+                if !lock.suppressed && lock.docker.is_some() {
+                    lock.images_cache = map_images(&items);
+                    changes.images = false;
+                    emit(&snapshot(&lock, &["images"]));
+                }
             }
+            failure => eprintln!("[DockerWatcher] list_images failed: {failure:?}"),
         }
     };
-    let (containers, images) = tokio::join!(containers, images);
-
-    let mut lock = state.write().await;
-    if lock.suppressed || lock.docker.is_none() {
-        return None;
-    }
-    let mut refreshed = Vec::new();
-    if let Some(containers) = containers {
-        lock.containers_cache = containers;
-        changes.containers = false;
-        refreshed.push("containers");
-    }
-    if let Some(images) = images {
-        lock.images_cache = images;
-        changes.images = false;
-        refreshed.push("images");
-    }
-    if std::mem::take(&mut changes.volumes) {
-        refreshed.push("volumes");
-    }
-    if std::mem::take(&mut changes.networks) {
-        refreshed.push("networks");
-    }
-
-    // Preserve the full snapshot fields for existing SSE clients. A frontend
-    // that understands changed resources can skip normalizing the other lists.
-    (!refreshed.is_empty()).then(|| serde_json::json!({
-        "containers": lock.containers_cache,
-        "images": lock.images_cache,
-        "changed": refreshed,
-    }))
+    // Publish each resource as it completes, including when the other times out.
+    tokio::join!(containers, images);
 }
 
 #[cfg(test)]
@@ -618,6 +625,75 @@ mod tests {
         assert!(changes.record(&event(EventMessageTypeEnum::IMAGE, "tag")));
         assert!(changes.images);
         assert!(!changes.containers && !changes.volumes && !changes.networks);
+    }
+
+    #[tokio::test]
+    async fn publishes_container_inventory_before_slow_images_and_queries_only_changed_resources() {
+        use axum::{Router, Json, routing::get};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::{Notify, mpsc};
+
+        let container_calls = Arc::new(AtomicUsize::new(0));
+        let image_calls = Arc::new(AtomicUsize::new(0));
+        let release_images = Arc::new(Notify::new());
+        let router = Router::new()
+            .route("/{version}/containers/json", get({
+                let calls = container_calls.clone();
+                move || {
+                    let calls = calls.clone();
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Json(serde_json::json!([]))
+                    }
+                }
+            }))
+            .route("/{version}/images/json", get({
+                let calls = image_calls.clone();
+                let release = release_images.clone();
+                move || {
+                    let calls = calls.clone();
+                    let release = release.clone();
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        release.notified().await;
+                        Json(serde_json::json!([]))
+                    }
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let docker = Docker::connect_with_http(&format!("http://{address}"), 5, bollard::API_DEFAULT_VERSION).unwrap();
+        let state = Arc::new(RwLock::new(DockerState {
+            docker: Some(docker.clone()),
+            containers_cache: vec![],
+            images_cache: vec![serde_json::json!({ "Id": "cached-image" })],
+            suppressed: false,
+            containerd_warned: false,
+        }));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut changes = ResourceChanges { containers: true, images: true, ..Default::default() };
+        let update = tokio::spawn({
+            let docker = docker.clone();
+            let state = state.clone();
+            async move {
+                update_cache(&docker, &state, &mut changes, |data| tx.send(data.clone()).unwrap()).await;
+                assert!(!changes.has_changes());
+            }
+        });
+        let first = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
+        assert_eq!(first["changed"], serde_json::json!(["containers"]));
+        assert_eq!(first["images"][0]["Id"], "cached-image");
+        release_images.notify_one();
+        let second = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
+        assert_eq!(second["changed"], serde_json::json!(["images"]));
+        assert_eq!(second["images"], serde_json::json!([]));
+        update.await.unwrap();
+        let mut changes = ResourceChanges { containers: true, ..Default::default() };
+        update_cache(&docker, &state, &mut changes, |_| {}).await;
+        assert_eq!(container_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(image_calls.load(Ordering::SeqCst), 1);
+        server.abort();
     }
 
     #[test]
@@ -737,8 +813,9 @@ mod tests {
                 containerd_warned: false,
             }));
             let mut changes = ResourceChanges { containers: true, ..Default::default() };
-            let res = update_cache(&docker, &state, &mut changes).await;
-            assert!(res.is_none(), "failed reads must not publish an empty snapshot");
+            update_cache(&docker, &state, &mut changes, |_| {
+                panic!("failed reads must not publish an empty snapshot");
+            }).await;
             assert!(changes.containers, "failed resource remains pending for retry");
             let lock = state.read().await;
             assert_eq!(lock.containers_cache.len(), 1, "Cache must not be clobbered on failure");

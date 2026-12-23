@@ -6,7 +6,6 @@ export const dockerState = $state({
   loading: true,
   containersError: null as string | null,
   imagesError: null as string | null,
-  runtimeName: "docker",
   eventCooldownUntil: 0,
 });
 
