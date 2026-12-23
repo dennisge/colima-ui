@@ -2,6 +2,7 @@ use bollard::query_parameters::{EventsOptions, ListContainersOptions, ListImages
 use bollard::Docker;
 use futures_util::stream::StreamExt;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 use tokio::sync::RwLock;
 
@@ -102,16 +103,19 @@ pub fn is_suppressed() -> bool {
 /// own copy, and when that copy was removed in favour of calling this, the
 /// difference between them turned out to be the `connect_with_defaults()`
 /// fallback — i.e. every machine running Docker Desktop rather than colima.
+fn connect_bollard_host(host: &str) -> Result<Docker, bollard::errors::Error> {
+    Docker::connect_with_host(host).map(|docker| docker.with_timeout(Duration::from_secs(5)))
+}
+
 pub(crate) fn connect_bollard() -> Option<Docker> {
-    // Try Colima socket detection first
+    // connect_with_host leaves the API version unpinned, so older daemons use
+    // their own default instead of receiving Bollard's newer /vX.Y prefix.
     if let Some((host, _)) = crate::path_util::detect_docker_host() {
-        // host is like "unix:///Users/mike/.colima/default/docker.sock"
-        let socket_path = host.trim_start_matches("unix://");
-        if let Ok(d) = Docker::connect_with_unix(socket_path, 5, bollard::API_DEFAULT_VERSION) {
-            return Some(d);
+        if let Ok(docker) = connect_bollard_host(&host) {
+            return Some(docker);
         }
     }
-    // Fallback to defaults (works if /var/run/docker.sock exists or DOCKER_HOST is set)
+    // Fallback to defaults (works if /var/run/docker.sock exists or DOCKER_HOST is set).
     Docker::connect_with_defaults().ok()
 }
 
@@ -554,6 +558,32 @@ pub(crate) async fn update_cache(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn unpinned_client_uses_older_daemon_api_without_newer_path_prefix() {
+        use axum::{routing::get, Json, Router};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = Router::new()
+            .route(
+                "/version",
+                get(|| async { Json(serde_json::json!({ "ApiVersion": "1.54" })) }),
+            )
+            .route(
+                "/images/json",
+                get(|| async { Json(serde_json::json!([])) }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let docker =
+            connect_bollard_host(&format!("http://{address}")).expect("connect to mock daemon");
+
+        assert!(docker.client_version().minor_version > 54);
+        let version = docker.version().await.expect("read mock daemon version");
+        assert_eq!(version.api_version.as_deref(), Some("1.54"));
+        let images = docker.list_images(None::<ListImagesOptions>).await.unwrap();
+        assert!(images.is_empty());
+        server.abort();
+    }
 
     #[test]
     fn docker_state_initializes_empty_when_no_daemon() {
