@@ -74,6 +74,34 @@ describe("Linux VM shell", () => {
     expect(screen.getByText(/No such directory/)).toBeTruthy();
   });
 
+  it("accepts a quoted guest directory when a successful probe also emits a warning", async () => {
+    vi.mocked(limaApi.list).mockResolvedValue([{ ...vm, status: "Running" }]);
+    vi.mocked(limaApi.shell)
+      .mockResolvedValueOnce("/tmp/guest files\nlimactl: warning: optional host agent is unavailable\n")
+      .mockResolvedValueOnce("command output\nlimactl: warning: optional host agent is unavailable\n");
+    render(LinuxVMs);
+    await fireEvent.click(await screen.findByText(vm.name));
+    const input = screen.getByRole("textbox");
+    const button = screen.getByRole("button", { name: "Run" });
+
+    await fireEvent.input(input, { target: { value: 'cd "/tmp/guest files"' } });
+    await fireEvent.click(button);
+    await waitFor(() => expect(input).toHaveAttribute(
+      "placeholder",
+      `${vm.name}:/tmp/guest files$ Enter command...`,
+    ));
+
+    await fireEvent.input(input, { target: { value: "pwd" } });
+    await fireEvent.click(button);
+    await waitFor(() => expect(screen.getByText(/command output/)).toBeTruthy());
+
+    expect(vi.mocked(limaApi.shell).mock.calls).toEqual([
+      [vm.name, "pwd -P", "/tmp/guest files"],
+      [vm.name, "pwd", "/tmp/guest files"],
+    ]);
+    expect(screen.getByText(/optional host agent is unavailable/)).toBeTruthy();
+  });
+
   it("ignores a command result from a closed shell and prevents duplicate submissions", async () => {
     const shell = deferredStart();
     vi.mocked(limaApi.list).mockResolvedValue([{ ...vm, status: "Running" }]);

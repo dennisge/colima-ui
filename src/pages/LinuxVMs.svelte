@@ -191,7 +191,10 @@
   }
 
   function parseShellDirectory(output: string) {
-    const directory = output.replace(/\r?\n$/, "");
+    // Successful limactl commands can still emit a host-side warning on stderr.
+    // lima_shell preserves its established stdout + stderr response contract, so
+    // directory probes deliberately consume only the command's first stdout line.
+    const directory = output.split(/\r?\n/, 1)[0] ?? "";
     if (!directory.startsWith("/") || directory.includes("\n") || directory.includes("\r")) {
       throw new Error("Could not determine the VM's working directory");
     }
