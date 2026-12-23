@@ -13,6 +13,14 @@ const listContainers = vi.fn();
 const listImages = vi.fn();
 const listVolumes = vi.fn();
 const listNetworks = vi.fn();
+const getRuntimeInfo = vi.fn();
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail; });
+  return { promise, resolve, reject };
+}
 
 /** GraphQL SSE subscriptions handed out by the module under test. */
 interface FakeSubscription {
@@ -39,6 +47,7 @@ vi.mock("./api", () => ({
   networksApi: { listNetworks: (...a: unknown[]) => listNetworks(...a) },
   sysMethods: {
     checkSystem: vi.fn().mockResolvedValue({}),
+    getRuntimeInfo: (...a: unknown[]) => getRuntimeInfo(...a),
     setResourceSaver: vi.fn().mockResolvedValue(undefined),
   },
   gapSubscribe: vi.fn((opts: FakeSubscription["opts"]) => {
@@ -116,6 +125,7 @@ beforeEach(() => {
   listImages.mockResolvedValue([]);
   listVolumes.mockResolvedValue([]);
   listNetworks.mockResolvedValue([]);
+  getRuntimeInfo.mockResolvedValue("docker");
 });
 
 afterEach(() => {
@@ -205,24 +215,189 @@ describe("teardown", () => {
   });
 });
 
+describe("resource reuse and event ordering", () => {
+  it("shares an in-flight full refresh and reuses warm snapshots on page entry", async () => {
+    const { refetchAllResources } = await import("./dataPoller");
+    const { containerResources, imageResources } = await import("./dockerResources");
+    const first = refetchAllResources();
+    expect(refetchAllResources()).toBe(first);
+    await Promise.all([first, containerResources.ensure(), imageResources.ensure()]);
+    await Promise.all([containerResources.ensure(), imageResources.ensure()]);
+
+    expect(listContainers).toHaveBeenCalledTimes(1);
+    expect(listImages).toHaveBeenCalledTimes(1);
+    expect(listVolumes).toHaveBeenCalledTimes(1);
+    expect(listNetworks).toHaveBeenCalledTimes(1);
+  });
+
+  it("applies only the indicated resource and ignores an older list response", async () => {
+    runInTauri = true;
+    const { startDataPoller } = await import("./dataPoller");
+    const { containerResources } = await import("./dockerResources");
+    const { dockerState } = await import("../store.svelte");
+    listImages.mockResolvedValue([{ Id: "current-image" }]);
+    const stop = startDataPoller();
+    await vi.runOnlyPendingTimersAsync();
+
+    const old = deferred<{ Id: string }[]>();
+    listContainers.mockReturnValueOnce(old.promise);
+    const reading = containerResources.refresh();
+    const receive = tauriListeners.get("docker-state-updated")!;
+    receive({ payload: {
+      containers: [{ Id: "current-container" }],
+      images: [{ Id: "older-image" }],
+      changed: ["containers"],
+    } });
+    old.resolve([{ Id: "older-container" }]);
+    await reading;
+
+    expect(dockerState.containers).toEqual([{ Id: "current-container" }]);
+    expect(dockerState.images).toEqual([{ Id: "current-image" }]);
+    expect(listVolumes).toHaveBeenCalledTimes(1);
+    expect(listNetworks).toHaveBeenCalledTimes(1);
+
+    receive({ payload: { changed: ["networks"] } });
+    await vi.runOnlyPendingTimersAsync();
+    expect(listNetworks).toHaveBeenCalledTimes(2);
+    expect(listVolumes).toHaveBeenCalledTimes(1);
+    expect(listImages).toHaveBeenCalledTimes(1);
+    stop();
+  });
+
+  it("keeps a successful in-flight image read when a partial snapshot omits failed images", async () => {
+    runInTauri = true;
+    const { startDataPoller } = await import("./dataPoller");
+    const { imageResources } = await import("./dockerResources");
+    const { dockerState } = await import("../store.svelte");
+    const stop = startDataPoller();
+    await vi.runOnlyPendingTimersAsync();
+
+    const successfulImages = deferred<{ Id: string }[]>();
+    listImages.mockReturnValueOnce(successfulImages.promise);
+    const reading = imageResources.refresh();
+
+    tauriListeners.get("docker-state-updated")!({ payload: {
+      containers: [{ Id: "container-from-partial-snapshot" }],
+    } });
+    successfulImages.resolve([{ Id: "image-from-api" }]);
+    await reading;
+
+    expect(dockerState.images).toEqual([{ Id: "image-from-api" }]);
+    stop();
+  });
+
+  it("discards replies from before disconnect and repopulates the lists after reconnect", async () => {
+    runInTauri = true;
+    const { startDataPoller, refetchAllResources } = await import("./dataPoller");
+    const { dockerState } = await import("../store.svelte");
+    const stop = startDataPoller();
+    await vi.runOnlyPendingTimersAsync();
+
+    const old = deferred<{ Id: string }[]>();
+    listContainers.mockReturnValueOnce(old.promise);
+    const reading = refetchAllResources();
+    tauriListeners.get("docker-connection-lost")!({ payload: {} });
+    tauriListeners.get("docker-state-updated")!({ payload: {
+      containers: [{ Id: "old-event" }], changed: ["containers"],
+    } });
+    old.resolve([{ Id: "old-connection" }]);
+    await reading;
+    expect(dockerState.containers).toEqual([]);
+    expect(dockerState.loading).toBe(true);
+
+    listContainers.mockResolvedValue([{ Id: "new-connection" }]);
+    tauriListeners.get("docker-reconnected")!({ payload: {} });
+    await vi.runOnlyPendingTimersAsync();
+    expect(dockerState.containers).toEqual([{ Id: "new-connection" }]);
+    expect(dockerState.loading).toBe(false);
+    stop();
+  });
+
+  it("refreshes again after a local change crosses an in-flight read", async () => {
+    const { imageResources } = await import("./dockerResources");
+    const { dockerState } = await import("../store.svelte");
+    const old = deferred<{ Id: string }[]>();
+    listImages.mockReturnValueOnce(old.promise);
+    const reading = imageResources.refresh();
+
+    listImages.mockResolvedValue([{ Id: "after-change" }]);
+    await imageResources.afterChange();
+    old.resolve([{ Id: "before-change" }]);
+    await reading;
+
+    expect(dockerState.images).toEqual([{ Id: "after-change" }]);
+    expect(listImages).toHaveBeenCalledTimes(2);
+  });
+
+  it("refreshes and coalesces runtime detection on reconnect while ignoring an older in-flight reply", async () => {
+    runInTauri = true;
+    const { startDataPoller } = await import("./dataPoller");
+    const { ensureDockerRuntime } = await import("./dockerResources");
+    const { dockerState } = await import("../store.svelte");
+    const stop = startDataPoller();
+    await vi.runOnlyPendingTimersAsync();
+
+    const stale = deferred<string>();
+    getRuntimeInfo.mockReturnValueOnce(stale.promise);
+    const initial = ensureDockerRuntime();
+    getRuntimeInfo.mockResolvedValueOnce("docker-current");
+    tauriListeners.get("docker-reconnected")!({ payload: {} });
+    tauriListeners.get("docker-reconnected")!({ payload: {} });
+    expect(getRuntimeInfo).toHaveBeenCalledTimes(2);
+
+    await vi.runOnlyPendingTimersAsync();
+    expect(dockerState.runtimeName).toBe("docker-current");
+
+    stale.resolve("docker-stale");
+    await initial;
+    expect(dockerState.runtimeName).toBe("docker-current");
+    stop();
+  });
+});
+
 describe("disconnect error handling and backoff", () => {
-  it("clears dockerState.containers and triggers refreshManual when listContainers fails", async () => {
+  it("retries failed volume and network event refreshes with one shared timer", async () => {
+    runInTauri = true;
+    const { startDataPoller } = await import("./dataPoller");
+    const stop = startDataPoller();
+    await vi.runOnlyPendingTimersAsync();
+
+    listVolumes.mockRejectedValueOnce(new Error("transient volume failure"));
+    listNetworks.mockRejectedValueOnce(new Error("transient network failure"));
+    tauriListeners.get("docker-state-updated")!({ payload: {
+      changed: ["volumes", "networks"],
+    } });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(listVolumes).toHaveBeenCalledTimes(2);
+    expect(listNetworks).toHaveBeenCalledTimes(2);
+    expect(vi.getTimerCount()).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(listVolumes).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(listVolumes).toHaveBeenCalledTimes(3);
+    expect(listNetworks).toHaveBeenCalledTimes(3);
+    expect(vi.getTimerCount()).toBe(0);
+    stop();
+  });
+
+  it("keeps the last good containers and applies images independently on a read failure", async () => {
     const { colimaApi } = await import("./api");
     const { dockerState } = await import("../store.svelte");
     const { refetchAllResources } = await import("./dataPoller");
 
-    // Populate with existing container
-    dockerState.containers = [{ Id: "c-active", Names: "web" } as unknown as (typeof dockerState.containers)[number]];
-    expect(dockerState.containers.length).toBe(1);
-
-
+    const existing = [{ Id: "c-active", Names: "web" }];
+    listContainers.mockResolvedValueOnce(existing);
+    await refetchAllResources();
     vi.mocked(colimaApi.listInstances).mockClear();
     listContainers.mockRejectedValue(new Error("Cannot connect to Docker daemon"));
+    listImages.mockResolvedValue([{ Id: "i-new" }]);
 
     await refetchAllResources();
 
-    // Verify containers are cleared on connection failure
-    expect(dockerState.containers).toEqual([]);
+    expect(dockerState.containers).toEqual(existing);
+    expect(dockerState.images).toEqual([{ Id: "i-new" }]);
     // Verify refreshManual was called (which invokes colimaApi.listInstances)
     expect(colimaApi.listInstances).toHaveBeenCalled();
   });
