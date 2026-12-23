@@ -161,7 +161,7 @@ function wrapOp(op: string, data: unknown, includeReceipt = false) {
   };
 }
 
-async function installWebBackendRoutes(page: Page) {
+async function installWebBackendRoutes(page: Page, beforeInventory?: (name: string) => Promise<void>) {
   await page.route(`${API_ORIGIN}/**`, async (route: Route) => {
     const req = route.request();
     const url = new URL(req.url());
@@ -486,6 +486,9 @@ async function installWebBackendRoutes(page: Page) {
       selfHealLog: [],
     };
 
+    if (["containers", "images", "volumes", "networks"].includes(opName)) {
+      await beforeInventory?.(opName);
+    }
     const payload = opName in OP_DATA ? OP_DATA[opName] : [];
     await route.fulfill({
       status: 200,
@@ -511,6 +514,62 @@ async function installWebBackendRoutes(page: Page) {
 }
 
 test.describe("ColimaUI Web Mode E2E", () => {
+  test("reuses warm inventory on navigation and coalesces overlapping manual refreshes", async ({ page }) => {
+    const calls: string[] = [];
+    await installWebBackendRoutes(page, async (name) => {
+      calls.push(name);
+      await new Promise((resolve) => { setTimeout(resolve, 200); });
+    });
+    // Keep mock subscriptions open; a real EOF is tested separately in Vitest.
+    await page.addInitScript(() => {
+      const original = window.fetch.bind(window);
+      window.fetch = (input, init) => {
+        const url = input instanceof Request ? input.url : String(input);
+        if (url.endsWith("/graphql/stream")) {
+          return Promise.resolve(new Response(new ReadableStream({
+            start(controller) { controller.enqueue(new TextEncoder().encode(": keepalive\n\n")); },
+          }), { headers: { "Content-Type": "text/event-stream" } }));
+        }
+        return original(input, init);
+      };
+    });
+    await page.goto(`/#token=${E2E_TOKEN}`);
+    await expect(page.getByText("VM Instances")).toBeVisible();
+    const pages = [
+      ["Containers", "/e2e-nginx"], ["Images", "nginx"],
+      ["Volumes", "pg_data"], ["Networks", "bridge"],
+    ];
+    async function visit(label: string, item: string) {
+      await page.getByRole("button", { name: new RegExp(`^${label}$`, "i") }).click();
+      await expect(page.getByText(item, { exact: true }).first()).toBeVisible();
+    }
+    for (const [label, item] of pages) await visit(label, item);
+    await expect.poll(() => new Set(calls).size).toBe(4);
+    const warmStart = calls.length;
+    const durations: number[] = [];
+    for (let cycle = 0; cycle < 5; cycle++) {
+      for (const [label, item] of pages) {
+        const start = performance.now();
+        await visit(label, item);
+        durations.push(performance.now() - start);
+      }
+    }
+    const warmCalls = calls.length - warmStart;
+    // Use the app's normal global refresh shortcut twice while requests are pending.
+    const refreshStart = calls.length;
+    await page.keyboard.press("Control+Shift+r");
+    await page.keyboard.press("Control+Shift+r");
+    await expect.poll(() => calls.length - refreshStart).toBeGreaterThanOrEqual(4);
+    await page.waitForTimeout(250);
+    const refreshCalls = calls.length - refreshStart;
+    durations.sort((a, b) => a - b);
+    console.log(JSON.stringify({ warmCalls, refreshCalls, switches: durations.length,
+      p50Ms: Math.round(durations[Math.ceil(durations.length * 0.5) - 1]),
+      p95Ms: Math.round(durations[Math.ceil(durations.length * 0.95) - 1]) }));
+    expect(warmCalls).toBe(0);
+    expect(refreshCalls).toBe(4);
+  });
+
   test("navigates across pages cleanly, renders fixed GAP Explorer & Command Center, and keeps zero horizontal overflow", async ({
     page,
   }) => {
