@@ -14,6 +14,8 @@
   let shellCmd = $state("");
   let shellOutput = $state("");
   let shellCwd = $state("/");
+  let shellRunning = $state(false);
+  let shellSession = 0;
 
   let showCreate = $state(false);
   let templates = $state<string[]>([]);
@@ -153,43 +155,50 @@
   }
 
   async function runShell() {
-    if (!selectedVM || !shellCmd.trim()) return;
     const cmd = shellCmd.trim();
-
-    if (cmd === "cd" || cmd === "cd ~" || cmd === "cd ~/") {
-      shellOutput += `${selectedVM.name}:${shellCwd}$ ${cmd}\n`;
-      shellCwd = "/";
-      shellCmd = "";
-      return;
-    }
-    if (cmd.startsWith("cd ")) {
-      const target = cmd.slice(3).trim();
-      try {
-        const cwdCmd = `cd ${shellCwd} && cd ${target} && pwd`;
-        const newPath = await limaApi.shell(selectedVM.name, cwdCmd);
-        const resolved = newPath.trim();
-        if (resolved) {
-          shellOutput += `${selectedVM.name}:${shellCwd}$ ${cmd}\n`;
-          shellCwd = resolved;
-        } else {
-          shellOutput += `${selectedVM.name}:${shellCwd}$ ${cmd}\ncd: no such directory: ${target}\n`;
-        }
-      } catch (e) {
-        shellOutput += `${selectedVM.name}:${shellCwd}$ ${cmd}\n${e}\n`;
-      }
-      shellCmd = "";
-      return;
-    }
-
-    const fullCmd = `cd ${shellCwd} && ${cmd}`;
+    if (!selectedVM || shellRunning || !cmd) return;
+    const { name } = selectedVM;
+    const session = shellSession;
+    shellRunning = true;
+    shellOutput += `${name}:${shellCwd}$ ${cmd}\n`;
+    shellCmd = "";
     try {
-      const output = await limaApi.shell(selectedVM.name, fullCmd);
-      shellOutput += `${selectedVM.name}:${shellCwd}$ ${cmd}\n${output}\n`;
-      shellCmd = "";
+      const cd = /^cd(?:[ \t]+(.+))?$/.exec(cmd);
+      if (cd) {
+        const target = cd[1] ?? "~";
+        let directory = target.replace(/^(['"])(.*)\1$/, "$2");
+        if (target === "~" || target.startsWith("~/")) {
+          const home = parseShellDirectory(await limaApi.shell(name, "printenv HOME", "/"));
+          if (session !== shellSession || !selectedVM) return;
+          directory = home + target.slice(1);
+        }
+        if (!directory.startsWith("/")) {
+          directory = `${shellCwd.replace(/\/$/, "")}/${directory}`;
+        }
+        const resolved = parseShellDirectory(await limaApi.shell(name, "pwd -P", directory));
+        if (session === shellSession) shellCwd = resolved;
+      } else {
+        const output = await limaApi.shell(name, cmd, shellCwd);
+        if (session === shellSession && output) {
+          shellOutput += output.endsWith("\n") ? output : output + "\n";
+        }
+      }
     } catch (e) {
-      shellOutput += `${selectedVM.name}:${shellCwd}$ ${cmd}\nError: ${e}\n`;
-      shellCmd = "";
+      if (session === shellSession) shellOutput += `${String(e)}\n`;
+    } finally {
+      if (session === shellSession) shellRunning = false;
     }
+  }
+
+  function parseShellDirectory(output: string) {
+    // Successful limactl commands can still emit a host-side warning on stderr.
+    // lima_shell preserves its established stdout + stderr response contract, so
+    // directory probes deliberately consume only the command's first stdout line.
+    const directory = output.split(/\r?\n/, 1)[0] ?? "";
+    if (!directory.startsWith("/") || directory.includes("\n") || directory.includes("\r")) {
+      throw new Error("Could not determine the VM's working directory");
+    }
+    return directory;
   }
 
   function statusColor(status: string) {
@@ -273,9 +282,12 @@
           {@const isRunning = vm.status === "Running"}
           <div
             onclick={() => {
+              shellSession += 1;
               selectedVM = vm;
+              shellCmd = "";
               shellOutput = "";
               shellCwd = "/";
+              shellRunning = false;
             }}
             style="padding: 16px; background: var(--bg-secondary); border-radius: 12px; border: 1px solid var(--border-primary); cursor: pointer; opacity: {isLoading
               ? 0.6
@@ -538,7 +550,7 @@
                 class="input"
                 style="flex: 1; font-family: var(--font-mono);"
               />
-              <button class="btn btn-primary" onclick={runShell}>Run</button>
+              <button class="btn btn-primary" onclick={runShell} disabled={shellRunning}>Run</button>
             </div>
           {/if}
         </div>

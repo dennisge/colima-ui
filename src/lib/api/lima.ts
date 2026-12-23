@@ -48,8 +48,8 @@ export const limaApi = {
     gapOp<string>("mutation", "limaDelete", { name, force }),
   info: () =>
     gapOp<string>("query", "limaInfo", { name: "" }),
-  shell: (name: string, command: string) =>
-    gapOp<string>("mutation", "limaShell", { name, command }),
+  shell: (name: string, command: string, workdir?: string) =>
+    gapOp<string>("mutation", "limaShell", { name, command, ...(workdir === undefined ? {} : { workdir }) }),
   templates: () =>
     gapOp<string>("query", "limaTemplates"),
   create: (config: { name: string; cpus?: number; memory?: number; disk?: number; template?: string }) =>
