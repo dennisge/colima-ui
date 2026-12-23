@@ -24,7 +24,7 @@ use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 pub use crate::auth::{auth_middleware, get_api_token};
 use crate::gap::{ColimaGapGateway, global_gateway};
 use crate::helpers::PORT_FORWARDS;
-use crate::sse::{get_sse_tx, sse_docker_watcher, sse_instance_publisher};
+use crate::sse::{get_sse_tx, sse_instance_publisher};
 
 /// Reject requests carrying a non-loopback `Host` header (DNS rebinding protection).
 async fn validate_host_header(
@@ -175,7 +175,6 @@ pub fn start_api_server() {
 
         let app = build_router_with_gateway(gw).await;
 
-        tokio::spawn(sse_docker_watcher());
         tokio::spawn(sse_instance_publisher());
 
         #[cfg(debug_assertions)]
