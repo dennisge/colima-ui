@@ -241,7 +241,8 @@ impl Connector for ColimaConnector {
                     "limaShell" => {
                         let name = arg_req_str(&raw, &["name"], "name")?;
                         let command = arg_opt_str(&raw, &["command"]).unwrap_or("").to_owned();
-                        Value::String(lima::lima_shell(name, command).await.map_err(to_ngc_err)?)
+                        let workdir = arg_opt_str(&raw, &["workdir"]).map(str::to_owned);
+                        Value::String(lima::lima_shell(name, command, workdir).await.map_err(to_ngc_err)?)
                     }
                     "migrationExecute" => {
                         let plan: engine_migration::MigrationPlan = deserialize_input(&raw)?;

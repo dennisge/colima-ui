@@ -1,12 +1,15 @@
-import { colimaApi, dockerApi, volumesApi, networksApi, sysMethods, gapSubscribe, type ColimaInstance, type SystemInfo } from "./api";
+import { colimaApi, sysMethods, gapSubscribe, type ColimaInstance, type SystemInfo } from "./api";
 import { loadCapabilities } from "../store/capabilities.svelte";
 import { normalizeContainer, normalizeImage } from "./normalizers";
+import {
+  containerResources, imageResources, volumeResources, networkResources,
+  ensureDockerRuntime, resumeDockerResources, suspendDockerResources,
+} from "./dockerResources";
 import { dockerState, resourceState, dashboardState, isEventCooldownActive, uiState, isValidPage } from "../store.svelte";
 import { getAppSetting } from "./settingsStore.svelte";
 import { setVisibleInterval } from "./visibleInterval";
 import { globalToast } from "./globalToast";
 import { t } from "./i18n.svelte";
-import { normalizeError, errorMessage } from "./errors";
 
 import { isRunningInTauri } from "./env";
 let _refetchRetryCount = 0;
@@ -14,6 +17,9 @@ const MAX_REFETCH_RETRIES = 10;
 let stopPolling: (() => void) | null = null;
 let refetchRetryTimeout: ReturnType<typeof setTimeout> | null = null;
 let disposed = false;
+let awaitingReconnect = false;
+let dockerRefetch: Promise<void> | null = null;
+let retryOnVisible: (() => void) | null = null;
 let stopSysPoll: (() => void) | null = null;
 let activeUnlisteners: (() => void)[] = [];
 
@@ -61,89 +67,84 @@ export async function refreshManual() {
   }
 }
 
-export async function refetchAllResources() {
-  if (disposed) return;
-  let fetchFailed = false;
-  const [containersRes, imagesRes] = await Promise.allSettled([
-    dockerApi.listContainers(true),
-    dockerApi.listImages(),
-  ]);
-
-  if (containersRes.status === "fulfilled") {
-    dockerState.containers = containersRes.value;
-    dockerState.containersError = null;
-    dockerState.loading = false;
-  } else {
-    fetchFailed = true;
-    dockerState.containers = [];
-    dockerState.containersError = errorMessage(normalizeError(containersRes.reason));
-    refreshManual();
-  }
-
-  if (imagesRes.status === "fulfilled") {
-    dockerState.images = imagesRes.value;
-    dockerState.imagesError = null;
-  } else {
-    fetchFailed = true;
-    dockerState.imagesError = errorMessage(normalizeError(imagesRes.reason));
-  }
-
-  try {
-    resourceState.volumes = await volumesApi.listVolumes();
-    resourceState.volumesLoading = false;
-  } catch {
-    fetchFailed = true;
-  }
-
-  try {
-    resourceState.networks = await networksApi.listNetworks();
-    resourceState.networksLoading = false;
-  } catch {
-    fetchFailed = true;
-  }
-
-  if (fetchFailed) {
-    // Checked before the retry branch below: a teardown mid-flight must not
-    // schedule retries when it never got to retry at all.
-    if (disposed) return;
-    if (refetchRetryTimeout) {
-      clearTimeout(refetchRetryTimeout);
-      refetchRetryTimeout = null;
-    }
-    _refetchRetryCount++;
-    const delay = _refetchRetryCount < MAX_REFETCH_RETRIES ? 5000 : 15000;
-    refetchRetryTimeout = setTimeout(() => {
-      if (disposed) return;
-      if (typeof document === "undefined" || document.visibilityState === "visible") {
-        refetchAllResources();
-      } else {
-        const onVisible = () => {
-          document.removeEventListener("visibilitychange", onVisible);
-          if (!disposed) refetchAllResources();
-        };
-        document.addEventListener("visibilitychange", onVisible, { once: true });
-      }
-    }, delay);
-  } else {
-    _refetchRetryCount = 0;
-  }
+function clearRefetchRetry() {
+  if (refetchRetryTimeout) clearTimeout(refetchRetryTimeout);
+  refetchRetryTimeout = null;
+  if (retryOnVisible) document.removeEventListener("visibilitychange", retryOnVisible);
+  retryOnVisible = null;
 }
 
-function handleDockerStateUpdated(data: { containers?: unknown[]; images?: unknown[] }) {
-  if (isEventCooldownActive()) return;
+function scheduleRefetchRetry() {
+  const delay = ++_refetchRetryCount < MAX_REFETCH_RETRIES ? 5000 : 15000;
+  refetchRetryTimeout = setTimeout(() => {
+    refetchRetryTimeout = null;
+    if (typeof document === "undefined" || document.visibilityState === "visible") {
+      void refetchAllResources();
+      return;
+    }
+    retryOnVisible = () => {
+      if (document.visibilityState !== "visible") return;
+      clearRefetchRetry();
+      void refetchAllResources();
+    };
+    document.addEventListener("visibilitychange", retryOnVisible);
+  }, delay);
+}
 
-  dockerState.containers = (data.containers || []).map((c) => normalizeContainer(c as Record<string, unknown>));
-  dockerState.images = (data.images || []).map((i) => normalizeImage(i as Record<string, unknown>));
-  dockerState.containersError = null;
-  dockerState.loading = false;
-  
-  setTimeout(() => {
-    volumesApi.listVolumes().then((v) => { resourceState.volumes = v; resourceState.volumesLoading = false; }).catch(() => {});
-    networksApi.listNetworks().then((n) => { resourceState.networks = n; resourceState.networksLoading = false; }).catch(() => {});
-  }, 1000);
+function refetchResources(ensureSnapshots = false): Promise<void> {
+  if (disposed) return Promise.resolve();
+  if (dockerRefetch) return dockerRefetch;
+  clearRefetchRetry();
+
+  const result = Promise.all([
+    ensureSnapshots ? containerResources.ensure() : containerResources.refresh(),
+    ensureSnapshots ? imageResources.ensure() : imageResources.refresh(),
+    volumeResources.refresh(),
+    networkResources.refresh(),
+  ]).then((results) => {
+    if (dockerRefetch !== result) return;
+    dockerRefetch = null;
+    if (results.every(Boolean)) {
+      _refetchRetryCount = 0;
+    } else {
+      if (!results[0]) void refreshManual();
+      scheduleRefetchRetry();
+    }
+  });
+  dockerRefetch = result;
+  return result;
+}
+
+export function refetchAllResources() {
+  return refetchResources();
+}
+
+interface DockerStateUpdate {
+  containers?: Record<string, unknown>[];
+  images?: Record<string, unknown>[];
+  changed?: ("containers" | "images" | "volumes" | "networks")[];
+}
+
+function handleDockerStateUpdated(data: DockerStateUpdate) {
+  if (disposed || awaitingReconnect) return;
+
+  if (!isEventCooldownActive() && Array.isArray(data.containers)
+      && (!data.changed || data.changed.includes("containers"))) {
+    containerResources.accept(data.containers.map(normalizeContainer));
+  }
+  if (Array.isArray(data.images) && (!data.changed || data.changed.includes("images"))) {
+    imageResources.accept(data.images.map(normalizeImage));
+  }
+  if (data.changed?.includes("volumes")) void volumeResources.afterChange();
+  if (data.changed?.includes("networks")) void networkResources.afterChange();
 }
 
 function handleConnectionLost() {
+  awaitingReconnect = true;
+  dockerRefetch = null;
+  clearRefetchRetry();
+  suspendDockerResources();
+  resumeDockerResources();
   dockerState.containers = [];
   dockerState.images = [];
   resourceState.volumes = [];
@@ -151,6 +152,12 @@ function handleConnectionLost() {
   dockerState.loading = true;
   resourceState.volumesLoading = true;
   resourceState.networksLoading = true;
+}
+
+function handleDockerReconnected() {
+  awaitingReconnect = false;
+  ensureDockerRuntime();
+  return refetchResources(true);
 }
 
 function showUnsupportedRuntimeToast(payload: { runtime?: string; profiles?: string[] }) {
@@ -175,6 +182,8 @@ export function startDataPoller() {
   // A second start after a teardown (HMR, or a re-mounted root) must not
   // inherit the previous run's disposed flag or its retry count.
   disposed = false;
+  awaitingReconnect = false;
+  resumeDockerResources();
   _refetchRetryCount = 0;
   refreshManual();
   refetchAllResources();
@@ -215,12 +224,12 @@ export function startDataPoller() {
         })
       );
       trackUnlisten(
-        mod.listen("docker-state-updated", (event: { payload: { containers?: unknown[]; images?: unknown[] } }) =>
+        mod.listen("docker-state-updated", (event: { payload: DockerStateUpdate }) =>
           handleDockerStateUpdated(event.payload)
         )
       );
       trackUnlisten(mod.listen("docker-connection-lost", handleConnectionLost));
-      trackUnlisten(mod.listen("docker-reconnected", refetchAllResources));
+      trackUnlisten(mod.listen("docker-reconnected", handleDockerReconnected));
       trackUnlisten(
         mod.listen("docker-unsupported-runtime", (event: { payload: { runtime?: string; profiles?: string[] } }) =>
           showUnsupportedRuntimeToast(event.payload)
@@ -249,6 +258,8 @@ export function startDataPoller() {
       if (stopPolling) {
         stopPolling();
         stopPolling = null;
+        awaitingReconnect = false;
+        void refetchAllResources();
       }
     };
 
@@ -296,11 +307,11 @@ export function startDataPoller() {
       onEvent: (ev) => {
         if (!ev?.topic) return;
         if (ev.topic === "docker-state-updated" && ev.data && typeof ev.data === "object") {
-          handleDockerStateUpdated(ev.data as { containers?: unknown[]; images?: unknown[] });
+          handleDockerStateUpdated(ev.data as DockerStateUpdate);
         } else if (ev.topic === "docker-connection-lost") {
           handleConnectionLost();
         } else if (ev.topic === "docker-reconnected") {
-          refetchAllResources();
+          handleDockerReconnected();
         } else if (
           ev.topic === "docker-unsupported-runtime" &&
           ev.data &&
@@ -321,7 +332,9 @@ export function stopDataPoller() {
   disposed = true;
   if (stopSysPoll) { stopSysPoll(); stopSysPoll = null; }
   if (stopPolling) { stopPolling(); stopPolling = null; }
-  if (refetchRetryTimeout) { clearTimeout(refetchRetryTimeout); refetchRetryTimeout = null; }
+  dockerRefetch = null;
+  suspendDockerResources();
+  clearRefetchRetry();
   const registered = activeUnlisteners;
   activeUnlisteners = [];
   for (const fn of registered) {

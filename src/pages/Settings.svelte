@@ -6,6 +6,7 @@
   import type { TlsTrustSummary, tlsTrustApi as tlsTrustApiType } from "../lib/api/secrets";
   import { setLanguage, getLanguage, t } from "../lib/i18n.svelte";
   import { dashboardState, uiState } from "../store.svelte";
+  import { APP_THEME_SETTING, getAppSetting, setAppSetting } from "../lib/settingsStore.svelte";
   import AIPanelSettings from "../components/settings/AIPanelSettings.svelte";
   import CliInstallerSection from "../components/settings/CliInstallerSection.svelte";
   import ExtensionsSettings from "../components/settings/ExtensionsSettings.svelte";
@@ -277,6 +278,18 @@
             <option value="ja">日本語</option>
           </select>
         </div>
+        <label style="display: flex; justify-content: space-between; align-items: center;">
+          <span style="font-weight: 500;">{t("settings.theme", { default: "Theme" })}</span>
+          <select
+            class="input select"
+            style="width: 200px;"
+            value={getAppSetting(APP_THEME_SETTING) === "light" ? "light" : "dark"}
+            onchange={(event) => setAppSetting(APP_THEME_SETTING, event.currentTarget.value)}
+          >
+            <option value="light">{t("settings.theme_light", { default: "Light" })}</option>
+            <option value="dark">{t("settings.theme_dark", { default: "Dark" })}</option>
+          </select>
+        </label>
       </div>
     </SettingsSection>
     </div>

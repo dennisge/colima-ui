@@ -210,8 +210,8 @@ pub async fn list_containers_with_state(
     // Try Bollard SDK first (faster — uses Docker socket directly)
     let mut bollard_error: Option<String> = None;
     if let Some(state) = state {
-        let lock = state.read().await;
-        if let Some(docker) = &lock.docker {
+        let docker = state.read().await.docker.clone();
+        if let Some(docker) = docker {
             match tokio::time::timeout(
                 std::time::Duration::from_secs(5),
                 docker.list_containers(Some(bollard::query_parameters::ListContainersOptions {
@@ -456,8 +456,8 @@ pub async fn list_images_with_state(
     // Try Bollard SDK first (faster — uses Docker socket directly)
     let mut bollard_error: Option<String> = None;
     if let Some(state) = state {
-        let lock = state.read().await;
-        if let Some(docker) = &lock.docker {
+        let docker = state.read().await.docker.clone();
+        if let Some(docker) = docker {
             match tokio::time::timeout(
                 std::time::Duration::from_secs(5),
                 docker.list_images(Some(bollard::query_parameters::ListImagesOptions {

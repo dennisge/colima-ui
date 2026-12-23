@@ -183,7 +183,10 @@
       "proxy_saved_toast": "已保存仓库代理模式（{mode}）"
     },
     "nav_label": "设置导航",
-    "system1_title": "System-1 决策引擎"
+    "system1_title": "System-1 决策引擎",
+    "theme": "主题",
+    "theme_light": "浅色",
+    "theme_dark": "深色"
   },
   "errors": {
     "panel_title": "错误详情",
@@ -498,7 +501,7 @@
     "bubble_open": "打开 Colima AI",
     "bubble_working": "Colima AI 正在运行 — 点击打开",
     "onboarding_title": "未配置 AI 提供商",
-    "onboarding_desc": "连接本地 Ollama 实例无需 API 密钥，或在设置中配置 Claude、OpenAI、Gemini 开始使用。",
+    "onboarding_desc": "请在设置中配置服务和模型。",
     "use_local_ollama": "使用本地 Ollama",
     "configure_provider": "配置提供商",
     "suggested_prompts": "建议提示词",
@@ -562,7 +565,7 @@
     "quickbar_select_provider": "选择 AI 提供商",
     "quickbar_select_model": "选择模型",
     "quickbar_custom_model": "自定义模型名称",
-    "quickbar_model_placeholder": "输入模型名称（例如 llama3.2）...",
+    "quickbar_model_placeholder": "输入模型名称…",
     "quickbar_fetch_models": "获取模型列表",
     "quickbar_fetching": "正在获取...",
     "quickbar_popular_models": "常用预设",
@@ -2027,5 +2030,10 @@
     "run_test": "运行 System-1 测试",
     "confidence_label": "置信度 {pct}%",
     "applied_live_toast": "System-1 Decision 已实时切换为 {provider}（无需重启）。"
+  },
+  "app_error": {
+    "title": "应用遇到错误",
+    "details": "技术详情",
+    "reload": "重新加载应用"
   }
 }

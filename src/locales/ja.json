@@ -183,7 +183,10 @@
       "proxy_saved_toast": "レジストリプロキシ設定 ({mode}) を保存しました"
     },
     "nav_label": "設定セクション",
-    "system1_title": "System-1 意思決定エンジン"
+    "system1_title": "System-1 意思決定エンジン",
+    "theme": "テーマ",
+    "theme_light": "ライト",
+    "theme_dark": "ダーク"
   },
   "errors": {
     "panel_title": "エラーの詳細",
@@ -498,7 +501,7 @@
     "bubble_open": "Colima AI を開く",
     "bubble_working": "Colima AI は実行中 — クリックして開く",
     "onboarding_title": "AI プロバイダーが未設定です",
-    "onboarding_desc": "API キー不要のローカル Ollama に接続するか、設定で Claude、OpenAI、Gemini を設定して開始してください。",
+    "onboarding_desc": "設定でプロバイダーとモデルを指定してください。",
     "use_local_ollama": "ローカル Ollama を使用",
     "configure_provider": "プロバイダーを設定",
     "suggested_prompts": "おすすめのプロンプト",
@@ -562,7 +565,7 @@
     "quickbar_select_provider": "AIプロバイダーを選択",
     "quickbar_select_model": "モデルを選択",
     "quickbar_custom_model": "カスタムモデル名",
-    "quickbar_model_placeholder": "モデル名を入力（例: llama3.2）...",
+    "quickbar_model_placeholder": "モデル名を入力…",
     "quickbar_fetch_models": "モデル一覧を取得",
     "quickbar_fetching": "取得中...",
     "quickbar_popular_models": "人気のプリセット",
@@ -2027,5 +2030,10 @@
     "run_test": "System-1 テストを実行",
     "confidence_label": "信頼度 {pct}%",
     "applied_live_toast": "System-1 Decision を {provider} に即時切り替えました（再起動不要）。"
+  },
+  "app_error": {
+    "title": "アプリでエラーが発生しました",
+    "details": "技術情報",
+    "reload": "アプリを再読み込み"
   }
 }
