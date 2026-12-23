@@ -148,7 +148,7 @@ pub fn emit_all(event_type: &str, data: &serde_json::Value) {
 /// The shared Docker watcher publishes updates from its own cache. This
 /// function takes an explicit snapshot for callers outside that watcher.
 pub async fn fetch_current_docker_state() -> Option<serde_json::Value> {
-    let docker = crate::docker_state::connect_bollard()?;
+    let docker = crate::docker_state::connect_bollard().await?;
     fetch_docker_state(&docker).await
 }
 
